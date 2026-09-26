@@ -28,6 +28,7 @@ contexts: dict[tuple[str, str], dict[str, Any]] = {}
 conversations: dict[str, dict[str, Any]] = {}
 sent_suppressions: set[str] = set()
 demo_conversations: dict[str, dict[str, Any]] = {}
+gemini_last_error = ""
 
 
 def _gemini_key() -> str:
@@ -48,8 +49,10 @@ def _gemini_key() -> str:
 
 def _gemini_generate(state: dict[str, Any], latest_message: str) -> dict[str, Any] | None:
     """Generate a grounded demo reply using Gemini's free-tier REST API, if configured."""
+    global gemini_last_error
     key = _gemini_key()
     if not key:
+        gemini_last_error = "No Gemini API key was found by this server."
         return None
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     merchant = state.get("merchant", {})
@@ -97,11 +100,20 @@ def _gemini_generate(state: dict[str, Any], latest_message: str) -> dict[str, An
         reply = generated.get("reply")
         suggestions = generated.get("suggestions")
         if not isinstance(reply, str) or not reply.strip():
+            gemini_last_error = "Gemini responded, but its reply was empty or not valid JSON."
             return None
         if not isinstance(suggestions, list):
             suggestions = []
+        gemini_last_error = ""
         return {"reply": reply.strip(), "suggestions": [s.strip() for s in suggestions if isinstance(s, str) and s.strip()][:3]}
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+    except urllib.error.HTTPError as exc:
+        gemini_last_error = f"Gemini API returned HTTP {exc.code}. Check the key, model access, or free-tier quota."
+        return None
+    except (urllib.error.URLError, TimeoutError) as exc:
+        gemini_last_error = "Gemini API could not be reached or timed out. Check the server's network connection."
+        return None
+    except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+        gemini_last_error = "Gemini returned an unexpected response format."
         return None
 
 
@@ -676,7 +688,9 @@ async def preview_reply(body: ReplyRequest) -> dict[str, Any]:
     state["turns"].append({"role": "bot", "body": result})
     state["last_action"] = "send"
     return {"action": "send", "body": result, "cta": "open_ended",
-            "rationale": "Reply is based on the latest message and supplied scenario facts; missing facts are called out instead of guessed."}
+            "provider": "fallback",
+            "fallback_reason": gemini_last_error or "Gemini did not return a usable reply.",
+            "rationale": "Gemini did not generate this reply; the local fallback answered using the supplied scenario facts."}
 
 
 @app.get("/ui/summary")

@@ -447,7 +447,7 @@ async function submitReply(message) {
     holder.classList.remove("hidden");
     appendConversationTurn("you", message);
     if (result.action === "send" && result.body) appendConversationTurn("vera", result.body);
-    holder.innerHTML = `<strong>${escapeHtml(result.action.toUpperCase())}${result.wait_seconds ? ` · ${Math.round(result.wait_seconds / 60)} min` : ""}</strong>${escapeHtml(result.rationale || "")}`;
+    holder.innerHTML = `<strong>${escapeHtml(result.action.toUpperCase())}${result.wait_seconds ? ` · ${Math.round(result.wait_seconds / 60)} min` : ""}${result.provider === "fallback" ? " · GEMINI FALLBACK" : ""}</strong>${escapeHtml(result.fallback_reason || result.rationale || "")}`;
     setText("#suggestion-caption", result.provider === "gemini" ? "Gemini suggestions · click one to fill the reply box" : "Reply ideas · based on this scenario · click to fill");
     renderReplySuggestions(scenario, result.body || result.rationale, result.action, result.suggestions);
     await refreshStatus();
