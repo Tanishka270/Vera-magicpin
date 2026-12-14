@@ -186,6 +186,49 @@ def _customer_name(customer: dict[str, Any]) -> str:
     return _text(_first(customer.get("identity", {}), "name", default="there"))
 
 
+def _active_offers(merchant: dict[str, Any]) -> list[str]:
+    return [
+        _text(offer.get("title"))
+        for offer in merchant.get("offers", [])
+        if isinstance(offer, dict) and offer.get("status") == "active" and _text(offer.get("title"))
+    ]
+
+
+def _percent(value: Any) -> str | None:
+    if not isinstance(value, (int, float)):
+        return None
+    percentage = value * 100 if abs(value) <= 1 else value
+    return f"{abs(percentage):g}%"
+
+
+def _humanize(value: Any) -> str:
+    return " ".join(_text(value).replace("_", " ").split())
+
+
+def _trigger_facts(payload: dict[str, Any], limit: int = 5) -> list[str]:
+    """Extract concise, non-identity facts from an unfamiliar trigger payload."""
+    facts = []
+    for key, value in payload.items():
+        normalized = _text(key).lower()
+        if (normalized in {"placeholder", "source", "scope", "kind"} or normalized.endswith("_id")
+                or any(token in normalized for token in ("phone", "email", "address", "consent", "opt_in", "suppression", "expiry"))):
+            continue
+        if isinstance(value, bool) or value is None:
+            continue
+        label = _humanize(key)
+        if isinstance(value, (str, int, float)):
+            text = _text(value)
+            if text and text.lower() not in {"true", "false", "none"}:
+                facts.append(f"{label}: {text}")
+        elif isinstance(value, list):
+            items = [_text(item) for item in value if isinstance(item, (str, int, float)) and _text(item)]
+            if items:
+                facts.append(f"{label}: {', '.join(items[:3])}")
+        if len(facts) >= limit:
+            break
+    return facts
+
+
 def _business_voice(merchant: dict[str, Any]) -> str:
     languages = merchant.get("identity", {}).get("languages", [])
     return "hinglish" if isinstance(languages, list) and "hi" in languages and "en" in languages else "english"
@@ -205,8 +248,12 @@ def _allowed_customer_message(customer: dict[str, Any], trigger: dict[str, Any])
     kind = _text(trigger.get("kind", "")).lower()
     if "appointment" in kind:
         expected = ("appointment",)
+    elif "wedding" in kind or "bridal" in kind:
+        expected = ("bridal", "appointment")
     elif "refill" in kind or "medication" in kind:
         expected = ("refill", "delivery")
+    elif "trial_followup" in kind:
+        expected = ("trial", "program", "renewal", "appointment")
     elif "recall" in kind:
         expected = ("recall",)
     elif "winback" in kind or "lapsed_hard" in kind:
@@ -265,22 +312,73 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
             if hinglish:
                 ask = ("Kya inmein se koi time theek rahega? YES reply karke confirm karein, ya STOP bhejein agar reminders nahi chahiye."
                        if slot_labels else "Kya aap next step mein madad chahenge? YES reply karein, ya STOP bhejein agar reminders nahi chahiye.")
-                body = f"Hi {name}, {biz} se. {detail.strip()} {ask}"
+                body = f"Hi {name}, {biz} ki taraf se ek reminder: {detail.strip()} {ask}"
             else:
                 ask = ("Would either time work? Reply YES to confirm, or STOP to opt out."
                        if slot_labels else "Would you like help with the next step? Reply YES, or STOP to opt out.")
                 body = f"Hi {name}, {biz} here.{detail} {ask}"
             return (body, "binary_yes_no", "Uses customer relationship and trigger details, respects consent, and offers one clear yes-or-stop choice.")
+        if "wedding_package_followup" in kind:
+            days = data.get("days_to_wedding")
+            timing = f"Your wedding is in {days} days. " if isinstance(days, int) else (f"Your wedding is on {data['wedding_date']}. " if data.get("wedding_date") else "")
+            trial = "Your bridal trial is complete. " if data.get("trial_completed") else ""
+            window = "The next-step window is open. " if data.get("next_step_window_open") else ""
+            return (f"Hi {name}, {biz} here. {timing}{trial}{window}Would you like help choosing your next appointment? Reply YES, or STOP to opt out.",
+                    "binary_yes_no", "Uses the wedding timeline and completed trial status when supplied, with one low-pressure booking action and explicit opt-out.")
+        if "trial_followup" in kind:
+            trial_date = _text(data.get("trial_date"))
+            options = data.get("next_session_options", [])
+            option = _text(options[0]) if isinstance(options, list) and options else ""
+            context = f"You visited for a trial on {trial_date}. " if trial_date else ""
+            next_step = f"The next session option is {option}. " if option else ""
+            return (f"Hi {name}, {biz} here. {context}{next_step}Would you like help choosing your next session? Reply YES, or STOP to opt out.",
+                    "binary_yes_no", "Continues the customer's trial journey using only the recorded date and session options, while respecting consent.")
         if "lapsed" in kind:
             last_visit = _text(customer.get("relationship", {}).get("last_visit"))
-            offers = [o.get("title") for o in merchant.get("offers", []) if isinstance(o, dict) and o.get("status") == "active" and o.get("title")]
-            when = f" since your last visit on {last_visit}" if last_visit else ""
-            offer = f" We currently have {offers[0]} listed." if offers else ""
-            return (f"Hi {name}, {biz} here. It’s been a while{when}.{offer} Reply YES if you'd like current availability, or STOP to opt out.",
-                    "binary_yes_no", "Uses the visit date and an active offer only when those facts are present; consent is checked before sending.")
+            owner = _merchant_name(merchant)
+            offers = _active_offers(merchant)
+            when = f"You last visited on {last_visit}. " if last_visit else ""
+            offer = f"Your current offer is {offers[0]}. " if offers else ""
+            elapsed = data.get("days_since_last_visit")
+            when = f"It’s been {elapsed} days since your last visit. " if isinstance(elapsed, int) else when
+            next_step = {
+                "dentists": "If you’d like to plan a follow-up, reply YES and I’ll help find a suitable time.",
+                "salons": "If you’d like to plan another visit, reply YES and I’ll help find a suitable time.",
+                "restaurants": "If you’d like to visit again, reply YES and I’ll help find a suitable time.",
+                "gyms": "If getting back to your routine is on your mind, reply YES and I’ll help find a suitable time.",
+                "pharmacies": "If you’d like to check on a previous purchase, reply YES and I’ll connect you with the team.",
+            }.get(_text(category.get("slug")), "If a visit is on your mind, reply YES and I’ll help find a suitable time.")
+            return (f"Hi {name}, {owner} from {biz} here. {when}{offer}{next_step} Reply STOP to opt out.",
+                    "binary_yes_no", "Uses the last-visit record when available, includes an active offer only if present, and offers a category-appropriate next step with opt-out.")
         return (f"Hi {name}, {biz} here. We have a quick update related to your recent visit. "
                 "Reply YES for details, or STOP to opt out.", "binary_yes_no",
                 "Customer message kept general because the trigger contains no specific service details.")
+
+    if kind == "supply_alert":
+        molecule = _text(data.get("molecule"))
+        manufacturer = _text(data.get("manufacturer"))
+        batches = data.get("affected_batches", [])
+        batch_text = ", ".join(_text(x) for x in batches if _text(x)) if isinstance(batches, list) else _text(batches)
+        details = []
+        if molecule:
+            details.append(molecule)
+        if manufacturer:
+            details.append(f"from {manufacturer}")
+        if batch_text:
+            details.append(f"batches {batch_text}")
+        alert = " — ".join(details) or _text(data.get("alert_id")) or "a supply alert"
+        return (f"Hi {who}, an alert is flagged for {alert}. Please verify affected stock against the supplied alert before advising customers. Want me to draft a staff check-list using these batch details?",
+                "binary_yes_no", "Surfaces the supplied product and batch identifiers, avoids giving medical advice, and proposes a concrete verification step.")
+
+    if kind == "wedding_package_followup" and (customer is None or scope != "customer"):
+        days = data.get("days_to_wedding")
+        wedding_date = _text(data.get("wedding_date"))
+        timing = f"{days} days to the wedding" if isinstance(days, int) else (f"the wedding is on {wedding_date}" if wedding_date else "the bridal follow-up window is open")
+        trial = " The bridal trial is complete." if data.get("trial_completed") else ""
+        offers = _active_offers(merchant)
+        offer = f" Your active bridal offer is {offers[0]}." if offers else ""
+        return (f"Hi {who}, {timing}.{trial}{offer} Want me to prepare one appointment follow-up for your approval?",
+                "binary_yes_no", "Uses the recorded wedding timeline and trial status to tee up one approval-ready salon follow-up.")
 
     if kind in {"research_digest", "research_digest_release", "regulation_change", "compliance_alert"}:
         item_id = _text(data.get("top_item_id"))
@@ -295,13 +393,26 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
             actionable = _text(item.get("actionable"))
             fact = summary or title
             citation = f" ({source})" if source else ""
-            body = f"Hi {who}, a {category.get('display_name', 'category')} update may be relevant to {biz}: {title}."
+            segment = _humanize(item.get("patient_segment"))
+            trial_n = item.get("trial_n")
+            cohort = merchant.get("customer_aggregate", {})
+            cohort_count = _first(cohort, "high_risk_adult_patients", "high_risk_adults", "high_risk_patient_count")
+            body = f"Hi {who}, {title}."
             if fact and fact != title:
                 body += f" {fact}"
+            if isinstance(trial_n, int):
+                body += f" The study included {trial_n:,} participants."
+            observed = f"{title} {fact}".lower().replace("-", " ").replace("_", " ")
+            observed_words = {word.rstrip("s") for word in observed.split()}
+            if segment and not all(word.rstrip("s") in observed_words for word in segment.lower().split()):
+                body += f" The finding is for {segment}"
+                if cohort_count is not None:
+                    body += f", a cohort of {cohort_count:,} in your account"
+                body += "."
             if actionable:
                 body += f" {actionable}."
             body += citation + " Want me to pull together a short summary?"
-            return body, "open_ended", "Uses the matching supplied category digest item and cites its provided source."
+            return body, "open_ended", "Selects the matching digest item, uses its supplied evidence and source, and offers to summarize it."
         return (f"Hi {who}, there is a new {kind.replace('_', ' ')} update for your category. "
                 "Would a short summary be useful?", "open_ended",
                 "Digest reference was unavailable, so the message avoids inventing its details.")
@@ -310,16 +421,55 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
         metric = _text(data.get("metric", "performance"))
         delta = data.get("delta_pct")
         window = _text(data.get("window", "the recent period"))
-        if isinstance(delta, (int, float)):
-            movement = f"{abs(delta) * 100:g}% {'down' if delta < 0 else 'up'}"
-        else:
-            movement = "changed"
+        if data.get("placeholder") or (not _text(data.get("metric")) and not isinstance(delta, (int, float))):
+            deltas = merchant.get("performance", {}).get("delta_7d", {})
+            if not isinstance(deltas, dict):
+                deltas = {}
+            observed = [(name[:-4] if name.endswith("_pct") else name, value) for name, value in deltas.items()
+                        if isinstance(value, (int, float))]
+            if observed:
+                expected_negative = kind in {"perf_dip", "seasonal_perf_dip"}
+                matching = [entry for entry in observed if (entry[1] < 0) == expected_negative and entry[1] != 0]
+                if not matching:
+                    latest = ", ".join(f"{name} {_percent(value)} {'down' if value < 0 else 'up'}" for name, value in observed[:2])
+                    expected_word = "decline" if expected_negative else "spike"
+                    body = f"Hi {who}, the {kind.replace('_', ' ')} alert has no metric, and your latest 7-day snapshot shows {latest}. I won’t label that a {expected_word} without matching data. Want me to refresh the alert?"
+                    return body, "binary_yes_no", "Compares the incomplete trigger with the merchant's latest performance snapshot and flags the contradiction instead of repeating a false alert."
+                metric, delta = min(matching, key=lambda entry: entry[1]) if expected_negative else max(matching, key=lambda entry: entry[1])
+                window = "7d"
+            elif data.get("placeholder"):
+                return (f"Hi {who}, the {kind.replace('_', ' ')} alert arrived without a metric or period. Can you share the number it refers to so I can suggest the right next step?",
+                        "open_ended", "Does not invent performance data when both trigger and merchant snapshot are missing the needed metric.")
+        percentage = _percent(delta)
+        direction = "fell" if isinstance(delta, (int, float)) and delta < 0 else "rose"
+        movement = f"{direction} {percentage}" if percentage else "changed"
         baseline = data.get("vs_baseline")
-        extra = f" The baseline noted is {baseline}." if baseline is not None else ""
-        seasonal = " The trigger notes this may be seasonal." if data.get("is_expected_seasonal") else ""
-        body = (f"Hi {who}, {biz}'s {metric} is {movement} over {window}.{extra}{seasonal} "
-                "Would you like me to look at the supplied numbers with you?")
-        return body, "open_ended", "References the trigger's metric and period without adding a causal claim."
+        baseline_text = f" versus the {baseline}-call baseline" if baseline is not None and metric == "calls" else (f" versus the {baseline} baseline" if baseline is not None else "")
+        seasonal = bool(data.get("is_expected_seasonal")) or "seasonal" in kind
+        if kind == "perf_spike" and percentage:
+            driver = _humanize(data.get("likely_driver"))
+            driver_fact = f" The trigger points to the {driver} as a likely driver." if driver else ""
+            offers = _active_offers(merchant)
+            offer_fact = f" Your active {offers[0]} could help keep that momentum." if offers else ""
+            body = f"Hi {who}, {biz}'s {metric} rose {percentage} over {window}{baseline_text}.{driver_fact}{offer_fact} Want me to draft one next step to build on it?"
+            return body, "binary_yes_no", "Recognizes a positive movement, names its supplied driver and uses an active offer only when available."
+        if seasonal and category.get("slug") == "gyms":
+            aggregate = merchant.get("customer_aggregate", {})
+            members = _first(aggregate, "total_active_members", "active_members")
+            churn = aggregate.get("monthly_churn_pct")
+            member_fact = f" You have {members} active members" if members is not None else ""
+            churn_fact = f" and monthly churn is {churn * 100:g}%" if isinstance(churn, (int, float)) else ""
+            offers = _active_offers(merchant)
+            offer_fact = f" Your active offer is {offers[0]}." if offers else "."
+            body = (f"Hi {who}, your {metric} {movement} over {window}, and this trigger flags the dip as seasonal."
+                    f"{member_fact}{churn_fact}.{offer_fact} Want me to draft a member-retention idea using those facts?")
+            return body, "binary_yes_no", "Acknowledges the expected seasonal dip, then redirects to the merchant's supplied retention signals and active offer."
+        body = f"Hi {who}, {biz}'s {metric} {movement} over {window}{baseline_text}."
+        offers = _active_offers(merchant)
+        if offers:
+            body += f" Your active {offers[0]} is one concrete option to feature."
+        body += " Want me to draft one profile update aimed at improving this metric?"
+        return body, "binary_yes_no", "States the supplied direction, magnitude, period and baseline, and proposes a measurable next step without claiming an outcome."
 
     if kind == "active_planning_intent":
         topic = _text(data.get("intent_topic", "this idea")).replace("_", " ")
@@ -339,28 +489,100 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
 
     if kind in {"curious_ask_due", "dormant_with_vera", "dormancy"}:
         prompt = _text(data.get("ask_template", ""))
+        days_silent = data.get("days_since_last_merchant_message")
+        last_topic = _text(data.get("last_topic"))
+        if kind == "dormant_with_vera" and (isinstance(days_silent, int) or last_topic):
+            context = f"It’s been {days_silent} days since we last spoke" if isinstance(days_silent, int) else "Following up"
+            topic = f" about {_humanize(last_topic)}" if last_topic else ""
+            return (f"Hi {who}, {context}{topic}. Want me to pick that back up?",
+                    "binary_yes_no", "Resumes the prior topic with a single low-effort yes/no handoff instead of a generic campaign re-introduction.")
+        if kind == "dormant_with_vera":
+            performance = merchant.get("performance", {})
+            calls = performance.get("calls")
+            directions = performance.get("directions")
+            window_days = performance.get("window_days", 30)
+            if calls is not None and directions is not None:
+                return (f"Hi {who}, your listing recorded {calls} calls and {directions} direction requests in the last {window_days} days. Want me to draft one local post to help turn that interest into visits?",
+                        "binary_yes_no", "Uses recent merchant performance as a relevant re-entry point and offers one concrete local next step.")
+        history = merchant.get("conversation_history", [])
+        latest = history[-1] if isinstance(history, list) and history and isinstance(history[-1], dict) else {}
+        if latest.get("from") in {"vera", "bot"} and latest.get("engagement") in {"merchant_no_reply", "no_reply"}:
+            offers = _active_offers(merchant)
+            if offers:
+                return (f"Hi {who}, I’ll avoid repeating my last check-in. Your active {offers[0]} is a useful starting point; want me to draft a short post around it?",
+                        "binary_yes_no", "Avoids repeating an unanswered message and offers a specific next step around the merchant's active offer.")
         if prompt == "what_service_in_demand_this_week":
-            body = f"Hi {who}, quick question about {biz}: which service has customers asked you about most this week? I can turn your answer into a short post or reply draft."
+            body = f"Hi {who}, what service has been asked about most at {biz} this week? I’ll turn your answer into a Google post and a short customer reply you can reuse."
         else:
-            body = f"Hi {who}, checking in about {biz}. Is there one business task you'd like a hand with this week?"
+            slug = _text(category.get("slug"))
+            questions = {
+                "dentists": "Which patient question came up most this week? I’ll turn your answer into a short education post.",
+                "salons": "Which service did customers ask for most this week? I’ll turn your answer into a Google post and a reusable price reply.",
+                "restaurants": "Which menu item should more nearby customers know about? I’ll turn it into one local post.",
+                "gyms": "Which class or time slot would you most like to fill this week? I’ll draft one member update around it.",
+                "pharmacies": "Which service or product should customers know to ask your team about this week? I’ll draft a clear profile update.",
+            }
+            body = f"Hi {who}, {questions.get(slug, f'What is one task I can take off your plate at {biz} this week?')}"
         return body, "open_ended", "Low-pressure check-in with a concrete offer of help."
 
-    if kind in {"renewal_due", "trial_followup", "winback_eligible"}:
-        days = data.get("days_remaining", data.get("days_since_expiry"))
+    if kind == "winback_eligible":
+        days = data.get("days_since_expiry")
+        added = data.get("lapsed_customers_added_since_expiry")
+        dip = _percent(data.get("perf_dip_pct"))
+        facts = []
+        if isinstance(days, int): facts.append(f"the plan expired {days} days ago")
+        if isinstance(added, int): facts.append(f"{added} customers have lapsed since then")
+        if dip: facts.append(f"performance is down {dip}")
+        detail = "; ".join(facts) or "the account flags a win-back opportunity"
+        return (f"Hi {who}, {biz}'s account shows {detail}. Want me to draft one respectful win-back message for review?",
+                "binary_yes_no", "Connects the supplied expiry, lapse and performance signals to a concrete win-back action without promising recovery.")
+
+    if kind in {"renewal_due", "trial_followup"}:
+        days = data.get("days_remaining")
         plan = _text(data.get("plan", ""))
         detail = f" Your {plan} plan" if plan else " Your plan"
         if days is not None:
-            detail += f" has {days} days noted in the account context."
+            detail += f" has {days} days remaining."
         else:
             detail += " may need a quick review."
-        return f"Hi {who},{detail} Would you like me to walk you through the available options?", "open_ended", "Uses only the supplied subscription or follow-up details."
+        amount = data.get("renewal_amount")
+        if amount is not None:
+            detail += f" Renewal amount: {amount}."
+        return f"Hi {who},{detail} Want me to summarise the available renewal options?", "binary_yes_no", "Uses the supplied plan, remaining time and renewal amount when present, then offers one next step."
 
-    if kind in {"festival_upcoming", "ipl_match_today", "seasonal_demand_shift"}:
+    if kind == "ipl_match_today":
+        event = _text(_first(data, "match", "event", "fixture", default="today's match"))
+        match_time = _text(_first(data, "match_time_iso", "date", "date_iso", default=""))
+        venue = _text(data.get("venue"))
+        parsed_match_time = _parse_time(match_time) if match_time else None
+        time_label = parsed_match_time.strftime("%I:%M %p").lstrip("0") if parsed_match_time else ""
+        when = f" at {time_label}" if time_label else " tonight"
+        venue_text = f" at {venue}" if venue else ""
+        offers = _active_offers(merchant)
+        restricted_offer = next((offer for offer in merchant.get("offers", []) if isinstance(offer, dict)
+                                 and offer.get("status") == "active" and "tue-thu" in _text(offer.get("title")).lower()), None)
+        if restricted_offer and data.get("is_weeknight") is False:
+            body = (f"Quick heads-up {who} — {event}{venue_text}{when}. Your active {restricted_offer['title']} is limited to Tue–Thu, so it won’t apply to this match."
+                    " Want me to draft a match-night post that doesn't promise the wrong offer?")
+            return body, "binary_yes_no", "Uses the match time and the active offer's weekday restriction to prevent a misleading promotion and proposes a timely alternative."
+        offer = f" Your active offer is {offers[0]}." if offers else ""
+        body = f"Quick heads-up {who} — {event}{venue_text}{when}.{offer} Want me to draft one match-night post using only the offer details that apply?"
+        return body, "binary_yes_no", "Uses the specific match context and references only active merchant offers, without inventing event performance claims."
+
+    if kind in {"festival_upcoming", "seasonal_demand_shift"}:
+        if kind == "festival_upcoming" and data.get("placeholder") and not any(data.get(key) for key in ("festival", "date", "days_until")):
+            return (f"Hi {who}, the festival alert for {biz} has no event or date. Which local occasion should I plan around? I’ll use only your listed offers.",
+                    "open_ended", "Requests the missing event and date instead of inventing a festival or timing.")
         event = _text(_first(data, "festival", "match", "event", "season", default=kind.replace("_", " ")))
         date = _text(_first(data, "date", "match_time_iso", "date_iso", default=""))
-        when = f" ({date})" if date else ""
-        return (f"Hi {who}, {event}{when} is in the trigger context. Would it help if I drafted one idea using your current offers?",
-                "open_ended", "Ties the message to the named event and offers a low-effort next step.")
+        days = data.get("days_until")
+        when = f" on {date}" if date else (f" in {days} days" if isinstance(days, int) else "")
+        relevance = _humanize(data.get("category_relevance"))
+        relevance_text = f" The supplied category signal is {relevance}." if relevance else ""
+        offers = _active_offers(merchant)
+        offer_text = f" Your active offer is {offers[0]}." if offers else ""
+        return (f"Hi {who}, {event}{when} is coming up.{relevance_text}{offer_text} Want me to draft one timely post using only details that apply?",
+                "binary_yes_no", "Ties the message to the named event and timing, includes category relevance and active offer only when present, and makes one clear ask.")
 
     if kind == "category_seasonal":
         signals = data.get("trends", [])
@@ -391,6 +613,10 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
         if kind == "competitor_opened":
             locality = _text(merchant.get("identity", {}).get("locality"))
             competitor = _text(data.get("competitor_name"))
+            if not competitor and data.get("placeholder"):
+                area = f" in {locality}" if locality else ""
+                return (f"Hi {who}, a competitor alert{area} arrived without a listing name or distance. Can you share the listing so I can compare verified details before suggesting a response?",
+                        "open_ended", "Requests the missing competitor identity instead of inventing a nearby business or claim.")
             distance = data.get("distance_km")
             their_offer = _text(data.get("their_offer"))
             details = f"{competitor} opened {f'{distance} km away' if distance is not None else f'near {locality}' if locality else 'nearby'}" if competitor else f"A new business is flagged{f' near {locality}' if locality else ''}"
@@ -400,45 +626,64 @@ def _compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[s
         elif kind == "gbp_unverified":
             path = _text(data.get("verification_path", "")).replace("_", " ")
             method = f" The recorded path is {path}." if path else ""
-            body = f"Hi {who}, {biz}'s Google Business Profile is marked unverified in the account context.{method} Want me to outline the verification steps?"
-            reason = "Names the supplied profile status and offers a concrete next step."
+            uplift = _percent(data.get("estimated_uplift_pct"))
+            estimate = f" The account estimates {uplift} potential uplift; that is not a guarantee." if uplift else ""
+            body = f"Hi {who}, the Google Business Profile for {biz} is marked unverified in the account context.{method}{estimate} Want me to outline the verification steps?"
+            reason = "Names the supplied verification status and path, caveats the estimated uplift, and offers one concrete next step."
         else:
-            body = f"Hi {who}, there’s a {topic} opportunity noted for {biz}. I can turn the supplied details into one practical next step—shall I draft it?"
-            reason = "Uses the trigger topic without assuming details that are absent from its payload."
+            signals = category.get("trend_signals", [])
+            query = _text(data.get("query"))
+            trend = next((item for item in signals if isinstance(item, dict) and (not query or item.get("query") == query)), None)
+            query = query or _text(trend.get("query")) if trend else query
+            change = data.get("delta_yoy", trend.get("delta_yoy") if trend else None)
+            change_text = _percent(change)
+            direction = "up" if isinstance(change, (int, float)) and change >= 0 else "down"
+            evidence = f" Search interest for {query} is {change_text} {direction} year over year." if query and change_text else (f" Search interest for {query} is noted in the category context." if query else "")
+            offer = _active_offers(merchant)
+            offer_text = f" Your active offer is {offer[0]}." if offer else ""
+            body = f"Hi {who}, the category trend flagged for {biz} is {topic}.{evidence}{offer_text} Want me to draft one profile update around it?"
+            reason = "Uses only the supplied trend query, movement and active offer, without turning a search trend into a sales guarantee."
         return body, "binary_yes_no", reason
 
     if kind in {"milestone_reached"}:
-        metric = _text(data.get("metric", "milestone")).replace("_", " ")
+        metric = _humanize(_first(data, "metric", "metric_or_topic", default=""))
         current, target = data.get("value_now"), data.get("milestone_value")
-        if current is not None and target is not None:
+        if metric == "milestone reached":
+            metric = ""
+        if metric and current is not None and target is not None:
             gap = max(0, target - current)
-            fact = f"{biz} is at {current} {metric}; the next milestone is {target} ({gap} to go)"
-        else:
-            fact = f"{biz} has a {metric} milestone noted in the account data"
-        return f"Hi {who}, {fact}. Want me to draft a short Google post for when it lands?", "binary_yes_no", "Uses current and target counts without claiming an imminent milestone has already been reached."
-
-    if kind == "ipl_match_today":
-        event = _text(_first(data, "match", "event", "fixture", default="today's match"))
-        offers = [o.get("title") for o in merchant.get("offers", []) if isinstance(o, dict) and o.get("status") == "active" and o.get("title")]
-        offer = f" using your active offer {offers[0]}" if offers else " without inventing an offer"
-        return f"Hi {who}, {event} is flagged for today. Want me to draft a timely post for {biz}{offer}?", "binary_yes_no", "Uses the named event and only references offers marked active in merchant context."
+            unit = "reviews" if metric in {"review count", "review counts", "reviews count"} else metric
+            fact = f"{biz} has {current} {unit}; the next milestone is {target} ({gap} to go)"
+            return f"Hi {who}, {fact}. Want me to draft a short Google post to mark it?", "binary_yes_no", "Uses current and target counts without claiming an imminent milestone has already been reached."
+        return (f"Hi {who}, a milestone alert came through for {biz}, but the context has no metric or count. What milestone did you reach? I can draft a post once I have the number.",
+                "open_ended", "Avoids repeating a placeholder as a fact; asks for the missing milestone detail before drafting.")
 
     if kind in {"review_theme_emerged", "review_theme"}:
-        theme = _text(data.get("theme", "a review theme")).replace("_", " ")
+        theme = _text(data.get("theme", "")).replace("_", " ")
         count = data.get("occurrences_30d")
+        if not theme:
+            themes = merchant.get("review_themes", [])
+            best = max((item for item in themes if isinstance(item, dict) and item.get("theme")),
+                       key=lambda item: item.get("occurrences_30d", 0), default=None)
+            if best:
+                theme = _humanize(best.get("theme"))
+                count = best.get("occurrences_30d", count)
+        if not theme:
+            return (f"Hi {who}, the review alert arrived without a theme or quote. Can you share the feedback it refers to? I’ll draft a response once we have the exact issue.",
+                    "open_ended", "Does not invent a customer complaint when the trigger and review context lack its details.")
         evidence = f" It appeared in {count} reviews in the last 30 days." if count is not None else ""
-        return (f"Hi {who}, the recent feedback mentions {theme}.{evidence} Want to look at a practical response?",
+        quote = _text(data.get("common_quote"))
+        quote_text = f' One review put it this way: “{quote[:180]}”.' if quote else ""
+        return (f"Hi {who}, recent feedback mentions {theme}.{evidence}{quote_text} Want me to draft a response that addresses it?",
                 "open_ended", "Uses the review theme and count only when the trigger provides them.")
 
-    details = []
-    for key in ("topic", "metric", "milestone_value", "value_now", "days_until", "delta_pct"):
-        value = data.get(key)
-        if isinstance(value, (str, int, float)):
-            details.append(f"{key.replace('_', ' ')}: {value}")
-    evidence = (" Details from the trigger: " + "; ".join(details) + ".") if details else ""
-    return (f"Hi {who}, I'm reaching out about {kind.replace('_', ' ')} for {biz}.{evidence} "
-            "Would you like help with a next step?", "open_ended",
-            "Generic safe fallback; includes only scalar details explicitly present in the trigger.")
+    details = _trigger_facts(data)
+    evidence = (" The trigger includes " + "; ".join(details) + ".") if details else ""
+    if data.get("placeholder") and not details:
+        return (f"Hi {who}, the {kind.replace('_', ' ')} alert for {biz} has no supporting details yet. Can you share what it refers to so I can suggest a useful next step?",
+                "open_ended", "Requests missing trigger context rather than sending a generic or invented message.")
+    return (f"Hi {who}, the {kind.replace('_', ' ')} update for {biz} includes relevant details.{evidence} Want me to suggest one practical next step?",
+            "open_ended", "Uses safe, non-identity facts supplied in the trigger and does not invent missing details.")
 
 
 def compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[str, Any],
