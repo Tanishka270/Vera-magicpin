@@ -8,6 +8,14 @@ The goal is simple: **one relevant message, one clear next step, and a reason yo
 
 > This project creates previews and API responses. It does not send real messages.
 
+## Live deployment
+
+- **Dashboard:** [Vera Merchant Studio](https://vera-magicpin-6gm4.onrender.com)
+- **Health check:** [`/v1/healthz`](https://vera-magicpin-6gm4.onrender.com/v1/healthz)
+- **Submission metadata:** [`/v1/metadata`](https://vera-magicpin-6gm4.onrender.com/v1/metadata)
+
+The Render free instance can spin down after inactivity. The first request after idle time may take 50 seconds or longer.
+
 ![Vera Merchant Studio overview: the workspace, scenario preview, and engine status](docs/images/vera-dashboard.png)
 
 ## At a glance
